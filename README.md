@@ -59,12 +59,6 @@ metric to the variation that served the request:
 client.track(ESCALATION_METRIC_KEY, to_ld_context(client, context), track_data, escalated)
 ```
 
-## No safe default anymore
-
-`config().invoke()` has no `default=` — it raises. `inspect_config()` never
-raises and distinguishes the failure modes: `state["meta"] is None` means
-LaunchDarkly is unreachable, `not state["enabled"]` means the kill switch is on.
-
 ## Running it
 
 ```bash
@@ -75,21 +69,9 @@ uv run python main.py
 Needs `.env` with `LD_SDK_KEY`, `LD_AGENT_CONFIG_KEY`, `DATABRICKS_HOST`,
 `DATABRICKS_TOKEN`, `DATABRICKS_ACCOUNT_ID`.
 
-Two Databricks paths, incompatible naming — this demo uses the first:
+Two Databricks paths, incompatible naming — **this demo uses the first**:
 
 | base_url                | expects                  | example                    |
 | ----------------------- | ------------------------ | -------------------------- |
 | `/serving-endpoints`    | serving endpoint name    | `databricks-gemma-3-12b`   |
 | `/ai-gateway/mlflow/v1` | Unity Catalog model name | `system.ai.gemma-3-12b-it` |
-
-[`models.txt`](models.txt) lists the endpoints verified live in this workspace,
-split into chat / reasoning / embeddings. Your AI Config needs a chat name.
-
-## Known gaps
-
-- `LD_ENVIRONMENT_ID` unset, so spans omit `feature_flag.set.id`, which the
-  Traces tab uses to correlate spans to the AI Config.
-- `build_params` passes parameters through unmapped — a camelCase `maxTokens`
-  from the LaunchDarkly UI raises `TypeError`.
-- Reasoning models return `message.content` as a list of parts; the handler
-  passes that through unflattened.
