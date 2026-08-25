@@ -13,7 +13,6 @@ from launchdarkly_ai_server import (
     config,
     create_handler,
     get_client,
-    inspect_config,
     parse_template,
     set_ld_span_attributes,
     set_openllmetry_completion,
@@ -179,7 +178,10 @@ async def call_databricks(
                     )
                 span.add_event(
                     "gen_ai.tool.call",
-                    {"gen_ai.tool.name": call.function.name, "gen_ai.tool.call_id": call.id},
+                    {
+                        "gen_ai.tool.name": call.function.name,
+                        "gen_ai.tool.call_id": call.id,
+                    },
                 )
                 result = tool_fn(json.loads(call.function.arguments))
                 if inspect.isawaitable(result):
