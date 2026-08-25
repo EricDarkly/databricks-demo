@@ -1,70 +1,36 @@
 # Custom provider handler for the LaunchDarkly AI SDK
 
-A worked example of the thing the docs don't spell out: **how to write your own
-provider handler** for the LaunchDarkly AI SDK (`launchdarkly-ai-server`) when no
-shipped handler fits your provider.
+How to write your own provider handler for `launchdarkly-ai-server` when no
+shipped handler fits. The demo routes a support agent through Databricks model
+serving, with the model and prompt controlled at runtime by an AI Config.
 
-The demo routes a support agent through Databricks model serving, with the model,
-prompt, and parameters controlled at runtime by a LaunchDarkly AI Config.
+## Why not a shipped handler
 
-## Why a custom handler at all
+Try `launchdarkly-ai-openai-messages` first. It doesn't fit here because it calls
+the Responses API (Databricks only passes that through for OpenAI-hosted models)
+and builds its own `AsyncOpenAI()` from `OPENAI_*` env vars, with no way to point
+it at `$DATABRICKS_HOST/serving-endpoints`. Both problems generalize to any
+gateway or self-hosted provider.
 
-The SDK ships handlers for common providers — `launchdarkly-ai-openai-messages`,
-`launchdarkly-ai-claude-messages`, and friends. Reach for one of those first.
+## Writing the handler
 
-They don't fit here for two reasons, and both are worth recognizing because they
-generalize to any gateway or self-hosted provider:
-
-1. **Wrong API surface.** The shipped OpenAI handler calls
-   `client.responses.create` (the Responses API). Databricks only passes
-   `/responses` through for OpenAI-hosted models; the Llama/Gemma/Qwen endpoints
-   in this workspace speak Chat Completions.
-2. **No client injection.** That handler builds its own `AsyncOpenAI()` from
-   `OPENAI_*` environment variables. There is no hook to hand it a client
-   pointed at `$DATABRICKS_HOST/serving-endpoints` with a Databricks token.
-
-So we keep the SDK's config resolution, targeting, metrics, and telemetry, and
-supply our own provider call. That is what `create_handler` exists for.
-
-## The four pieces of a handler
-
-### 1. A function with the handler signature
-
-`call_databricks` in [`main.py`](main.py) — the SDK calls it with everything it
-already resolved for you:
+**1. Match the signature.** `call_databricks` in [`main.py`](main.py) receives
+everything the SDK already resolved:
 
 ```python
-async def call_databricks(
-    ai_config: dict[str, Any],           # resolved variation: model, messages, tools
-    user_input: str | None = None,
-    tool_handlers: dict[str, Any] | None = None,
-    variables: dict[str, Any] | None = None,   # your template vars + SDK's "__ld" payload
-    history: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    ...
+async def call_databricks(ai_config, user_input=None, tool_handlers=None,
+                          variables=None, history=None) -> dict[str, Any]:
     return {"output": output, "usage": {"input_tokens": n, "output_tokens": m}}
 ```
 
-The return shape is the contract. `execute_and_track` reads `usage` off that dict
-to emit token metrics, so the key names matter — it accepts
-`input_tokens`/`output_tokens`, `inputTokens`/`outputTokens`, or `input`/`output`,
-and always recomputes `total` itself.
+The return shape is the contract — `execute_and_track` reads `usage` off it to
+emit token metrics.
 
-### 2. Render the prompt yourself
+**2. Render the prompt.** The variation's messages arrive with `{{mustache}}`
+placeholders intact. Use the SDK's `parse_template` so behavior matches the
+shipped handlers.
 
-The SDK hands you the variation's `messages` (or `instructions`) with
-`{{mustache}}` placeholders still in them. Interpolation is the handler's job —
-use the SDK's own `parse_template` so behavior matches the shipped handlers:
-
-```python
-{"role": m["role"], "content": parse_template(m["content"], variables)}
-```
-
-`build_messages` also folds in `history` and appends `user_input` only when the
-rendered prompt doesn't already end with a user turn, so a variation that
-templates `{{user_input}}` into its own prompt doesn't get it twice.
-
-### 3. Register it with `create_handler`
+**3. Register with `create_handler`.**
 
 ```python
 databricks_handlers = [
@@ -73,81 +39,39 @@ databricks_handlers = [
 ]
 ```
 
-Two details that will bite you:
+The `"*"` provider wildcard matters: `select_handler` matches
+`config["provider"]["name"]` exactly, and no built-in name matches `Databricks`.
+Mode also comes from the variation now, so registering both modes means flipping
+mode in the LaunchDarkly UI needs no code change.
 
-- **The provider wildcard.** `select_handler` matches
-  `config["provider"]["name"]` against the handler's `provides_for[0]` exactly,
-  or accepts `"*"`. This AI Config declares provider `Databricks`, which no
-  built-in name matches — so `"*"` is what makes it resolve.
-- **Mode comes from the variation, not the call site.** There is no more
-  `completion_config()` vs `agent_config()`. A variation in agent mode with only
-  a `("*", "messages")` handler registered raises
-  `Handler for provider X with mode agent not found`. Registering both modes
-  against one function means flipping the mode in the LaunchDarkly UI needs no
-  code change — the tool loop agent mode relies on is already in the handler.
-
-### 4. Emit spans — metrics come free, traces do not
-
-This is the easiest thing to miss. Metrics and traces travel different paths:
-
-|                    | Who emits it                             | Works with a custom handler? |
-| ------------------ | ---------------------------------------- | ---------------------------- |
-| `$ld:ai:*` metrics | `execute_and_track`, around your handler | Yes, automatically           |
-| LLM traces         | **the handler itself**                   | Only if you write them       |
-
-If your handler creates no spans, the AI Config's dashboards populate but its
-Traces tab reports _"No LLM traces detected"_ — a confusing signal, because
-everything looks half-wired. The shipped handlers do this work internally; a
-custom one has to do it explicitly. The SDK exports the helpers for it:
+**4. Emit spans.** Metrics and traces travel different paths — `$ld:ai:*` metrics
+come from `execute_and_track` wrapping your handler, but **traces only exist if
+the handler creates them.** Skip this and the AI Config's dashboards populate
+while its Traces tab reports "No LLM traces detected."
 
 ```python
 span = trace.get_tracer(TRACER_NAME).start_span("databricks.chat")
-span.set_attribute("gen_ai.request.model", model)
 set_ld_span_attributes(span, variables)   # config/variation/run ids + feature_flag event
 set_openllmetry_prompt(span, messages)    # gen_ai.prompt.N.* for the LLM Summary tab
-...
-set_openllmetry_completion(span, text, usage)
-span.set_status(StatusCode.OK)
 ```
 
-`set_ld_span_attributes` is the important one — it reads the `__ld` payload the
-SDK injected into `variables` and stamps `launchdarkly.config.key`,
-`launchdarkly.variation.key`, `launchdarkly.run.id`, and the `feature_flag` span
-event. You never touch `TrackData` directly.
-
-Note the `finally: span.end()` and the `except` that records the exception and
-sets `StatusCode.ERROR`: a failed generation should still produce a trace.
+`set_ld_span_attributes` reads the `__ld` payload the SDK injected into
+`variables`, so you never touch `TrackData` directly.
 
 ## Custom metrics
 
-There is no `tracker` object anymore. `create_tracker()` and
-`tracker.track_success()` are gone; the built-in metrics are automatic. Custom
-metrics go through the LD client, and the way you tie one to the AI Config that
-served the request is to pass `result.track_data` as the event payload:
+No more `tracker` object. Pass `result.track_data` as the event payload to tie a
+metric to the variation that served the request:
 
 ```python
 client.track(ESCALATION_METRIC_KEY, to_ld_context(client, context), track_data, escalated)
 ```
 
-That payload carries `configKey`, `variationKey`, `version`, `modelName`,
-`providerName`, and a per-request `runId` — the same attribution the built-in
-`$ld:ai:*` events use, so your metric stays comparable per variation.
-
-`track_escalation` in `main.py` is a stand-in that rolls a random 0/1 in place of
-a real human-handoff signal.
-
 ## No safe default anymore
 
-The legacy SDK took a `default=` config so the agent still ran when LaunchDarkly
-was unreachable. `config().invoke()` has no equivalent — it raises. If you need
-a fallback, own it in your app. `inspect_config()` never raises and is the clean
-way to tell the two failure modes apart:
-
-```python
-state = await inspect_config(KEY, context)
-state["meta"] is None      # LaunchDarkly unreachable -> fall back locally
-not state["enabled"]       # kill switch flipped -> return a disabled message
-```
+`config().invoke()` has no `default=` — it raises. `inspect_config()` never
+raises and distinguishes the failure modes: `state["meta"] is None` means
+LaunchDarkly is unreachable, `not state["enabled"]` means the kill switch is on.
 
 ## Running it
 
@@ -156,21 +80,24 @@ uv sync
 uv run python main.py
 ```
 
-Requires a `.env` with `LD_SDK_KEY`, `LD_AGENT_CONFIG_KEY`, `DATABRICKS_HOST`,
-`DATABRICKS_TOKEN`, and `DATABRICKS_ACCOUNT_ID`.
+Needs `.env` with `LD_SDK_KEY`, `LD_AGENT_CONFIG_KEY`, `DATABRICKS_HOST`,
+`DATABRICKS_TOKEN`, `DATABRICKS_ACCOUNT_ID`.
 
-### Databricks endpoint gotcha
+Two Databricks paths, incompatible naming — this demo uses the first:
 
-Two paths, two incompatible naming schemes:
-
-| base_url                | expects                  | example                    |
-| ----------------------- | ------------------------ | -------------------------- |
-| `/serving-endpoints`    | serving endpoint name    | `databricks-gemma-3-12b`   |
+| base_url | expects | example |
+|---|---|---|
+| `/serving-endpoints` | serving endpoint name | `databricks-gemma-3-12b` |
 | `/ai-gateway/mlflow/v1` | Unity Catalog model name | `system.ai.gemma-3-12b-it` |
 
-This demo uses `/serving-endpoints`. The AI Gateway path needs _model provider
-services_ provisioned, and rejects serving-endpoint names with
-`501 NOT_IMPLEMENTED` pointing you at Unity Catalog names that then `404` on the
-other path. [`models.txt`](models.txt) lists the endpoints verified live in this
-workspace, split into chat / reasoning / embeddings — the model in your AI Config
-has to be one of the chat names.
+[`models.txt`](models.txt) lists the endpoints verified live in this workspace,
+split into chat / reasoning / embeddings. Your AI Config needs a chat name.
+
+## Known gaps
+
+- `LD_ENVIRONMENT_ID` unset, so spans omit `feature_flag.set.id`, which the
+  Traces tab uses to correlate spans to the AI Config.
+- `build_params` passes parameters through unmapped — a camelCase `maxTokens`
+  from the LaunchDarkly UI raises `TypeError`.
+- Reasoning models return `message.content` as a list of parts; the handler
+  passes that through unflattened.
