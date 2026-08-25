@@ -4,14 +4,6 @@ How to write your own provider handler for `launchdarkly-ai-server` when no
 shipped handler fits. The demo routes a support agent through Databricks model
 serving, with the model and prompt controlled at runtime by an AI Config.
 
-## Why not a shipped handler
-
-Try `launchdarkly-ai-openai-messages` first. It doesn't fit here because it calls
-the Responses API (Databricks only passes that through for OpenAI-hosted models)
-and builds its own `AsyncOpenAI()` from `OPENAI_*` env vars, with no way to point
-it at `$DATABRICKS_HOST/serving-endpoints`. Both problems generalize to any
-gateway or self-hosted provider.
-
 ## Writing the handler
 
 **1. Match the signature.** `call_databricks` in [`main.py`](main.py) receives
@@ -85,9 +77,9 @@ Needs `.env` with `LD_SDK_KEY`, `LD_AGENT_CONFIG_KEY`, `DATABRICKS_HOST`,
 
 Two Databricks paths, incompatible naming — this demo uses the first:
 
-| base_url | expects | example |
-|---|---|---|
-| `/serving-endpoints` | serving endpoint name | `databricks-gemma-3-12b` |
+| base_url                | expects                  | example                    |
+| ----------------------- | ------------------------ | -------------------------- |
+| `/serving-endpoints`    | serving endpoint name    | `databricks-gemma-3-12b`   |
 | `/ai-gateway/mlflow/v1` | Unity Catalog model name | `system.ai.gemma-3-12b-it` |
 
 [`models.txt`](models.txt) lists the endpoints verified live in this workspace,
